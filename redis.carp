@@ -512,14 +512,17 @@ input could ever make it decode; else `Nothing`.")
   (doc encode-command
     "encodes command name `cmd` and its already-encoded `args` into a RESP
 multi-bulk wire string. Sub-commands in `cmd` are separated by spaces (e.g.
-`@\"CLIENT ID\"`).")
+`@\"CLIENT ID\"`). Integer arguments are sent as bulk strings.")
   (defn encode-command [cmd args]
     (str
       &(Arr
         (Array.concat
           &[(Array.copy-map &(fn [x] (Box.init (to-redis @x)))
                             &(Pattern.split #" " cmd))
-            (Array.copy-map &(fn [x] (Box.init @x)) args)])))))
+            (Array.copy-map
+              &(fn [x]
+                (Box.init (match-ref x (Integer i) (Str (Long.str @i)) _ @x)))
+              args)])))))
 
 (deftype Redis [sock TcpStream
                 buf (Array Byte)])
