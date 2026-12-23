@@ -1298,6 +1298,23 @@ shows up as leftovers a later command would misread.")
     &(RESP.encode-command "CONFIG GET" &[(to-redis @"maxmemory")])
     "encode-command splits a multi-word command name with arguments")
 
+  (assert-equal test
+    "*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$2\r\n10\r\n"
+    &(RESP.encode-command "EXPIRE" &[(to-redis @"k") (to-redis 10)])
+    "encode-command sends an Int argument as a bulk string")
+
+  (assert-equal test
+    "*3\r\n$6\r\nINCRBY\r\n$1\r\nn\r\n$2\r\n-7\r\n"
+    &(RESP.encode-command "INCRBY" &[(to-redis @"n") (to-redis -7)])
+    "encode-command sends a negative Int argument as a bulk string")
+
+  (assert-equal test
+    "*3\r\n$6\r\nINCRBY\r\n$1\r\nn\r\n$10\r\n2147483648\r\n"
+    &(RESP.encode-command "INCRBY"
+                          &[(to-redis @"n")
+                            (to-redis (+ (Long.from-int 2147483647) 1l))])
+    "encode-command sends a Long argument past Int.MAX as a bulk string")
+
   ; --- pub/sub message decoding ---
   (assert-true test
     (match (PubSubMessage.decode-message
