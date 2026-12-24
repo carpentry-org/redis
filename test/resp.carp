@@ -118,6 +118,57 @@ each re-encoded, or `ERR` and the error.")
           (TcpListener.close l)))
     out))
 
+(register exit-now (Fn [Int] ()) "_exit")
+
+(register kill (Fn [Int Int] Int))
+
+(doc hang-up-after
+  "ends the server’s side of a connection after `s` seconds, from a second
+process. Returns the id of that process.")
+(defn hang-up-after [srv s]
+  (let-do [pid (System.fork)]
+    (when-do (= pid 0)
+      (System.sleep-seconds s)
+      (TcpStream.shutdown-write srv)
+      (exit-now 0))
+    pid))
+
+(doc with-server
+  "what `f` returns for a client opened with a timeout of `seconds` and the
+server’s side of its connection. The server hangs up after 5 s, so a client that
+waits for ever fails its row instead of stopping the suite.")
+(defn with-server [seconds f]
+  (match (TcpListener.bind "127.0.0.1" 0)
+    (Result.Error e) [e]
+    (Result.Success l)
+      (let-do [port (TcpListener.local-port &l)
+               out (match (Redis.open-with-timeout "127.0.0.1" port seconds)
+                 (Result.Error e) [e]
+                 (Result.Success r)
+                   (match (TcpListener.accept &l)
+                     (Result.Error e) [e]
+                     (Result.Success srv)
+                       (let-do [guard (hang-up-after &srv 5)
+                                res (~f &r &srv)]
+                         (when (> guard 0)
+                           (ignore (kill guard System.signal-term)))
+                         (TcpStream.close srv)
+                         (Redis.close r)
+                         res)))]
+        (TcpListener.close l)
+        out)))
+
+(defn answer [srv wire] (ignore (TcpStream.send srv wire)))
+
+(defn note! [out res] (Array.push-back! out (show-reply res)))
+
+(defn note-sent! [out res] (note! out (Result.map res &(fn [_] @"sent"))))
+
+(def late "ERR Resource temporarily unavailable")
+
+(def refused
+  "ERR not sent: an earlier command still has no reply, read it with Redis.read or, if that fails, close this connection and open a new one")
+
 (doc prefix-counts
   "how many values every prefix of `s` decodes to, one digit per prefix length
 from 0 to `(String.length s)`.")
@@ -1761,4 +1812,189 @@ shows up as leftovers a later command would misread.")
   (assert-true test
     (let-do [p (feed-n &(chunk-by "*2\r\n$3\r\nfoo\r\n:7\r\n" 1) 1)]
       (and (= (Array.length (Pair.a &p)) 1) (String.empty? (Pair.b &p))))
-    "buffered read: an array delivered one byte at a time reassembles"))
+    "buffered read: an array delivered one byte at a time reassembles")
+
+  ; --- replies that are still owed ---
+  (assert-equal test
+    &[@late
+      @refused
+      @refused
+      @refused
+      @"*2\r\n$3\r\nget\r\n$1\r\na\r\n"
+      @"$1\r\nA\r\n"
+      @"$1\r\nB\r\n"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (RedisPipeline.add &p @"GET" &[(to-redis @"b")])
+                      (note! &out (Redis.get r @"a"))
+                      (note! &out (Redis.get r @"b"))
+                      (note! &out (Redis.pipeline-exec r &p))
+                      (note! &out (Redis.transaction-exec r &p))
+                      (note! &out (TcpStream.read srv))
+                      (answer srv "$1\r\nA\r\n$1\r\nB\r\n")
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.get r @"b"))
+                      out)))
+    "nothing is sent after a timeout until the late reply is read")
+
+  (assert-equal test
+    &[@refused @":1\r\n" @refused @":2\r\n" @":3\r\n"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])]
+                      (ignore (Redis.send r @"PING" &[]))
+                      (ignore (Redis.send r @"PING" &[]))
+                      (answer srv ":1\r\n:2\r\n:3\r\n")
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "every `send` needs its own `read` before the next command")
+
+  (assert-equal test
+    &[@late @refused @"$5\r\nhello\r\n" @":3\r\n" @":4\r\n"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (for [_ 0 3] (RedisPipeline.add &p @"PING" &[]))
+                      (answer srv ":1\r\n$5\r\nhel")
+                      (note! &out (Redis.pipeline-exec r &p))
+                      (note! &out (Redis.ping r))
+                      (answer srv "lo\r\n:3\r\n:4\r\n")
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "a pipeline that times out half way is owed the replies still missing")
+
+  (assert-equal test
+    &[@late @"2" @":1\r\n" @":2\r\n" @":3\r\n"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (for [_ 0 2] (RedisPipeline.add &p @"PING" &[]))
+                      (note! &out (Redis.pipeline-exec r &p))
+                      (Array.push-back! &out (Int.str @(Redis.owed r)))
+                      (answer srv ":1\r\n:2\r\n:3\r\n")
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "a pipeline without any reply is owed all of them")
+
+  (assert-equal test
+    &[@"(QueueFailed [(QueueError 0 @\"no\")])"
+      @":1\r\n"
+      @"ERR connection closed"
+      @"1"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (RedisPipeline.add &p @"X" &[])
+                      (answer srv
+                              "+OK\r\n-no\r\n-EXECABORT\r\n:1\r\n+OK\r\n+QUEUED\r\n")
+                      (TcpStream.shutdown-write srv)
+                      (note! &out (Redis.transaction-exec r &p))
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.transaction-exec r &p))
+                      (Array.push-back! &out (Int.str @(Redis.owed r)))
+                      out)))
+    "a transaction reads all its replies, or is owed the rest")
+
+  (assert-equal test
+    &[@"-ERR no\r\n"
+      @":1\r\n"
+      @"ERR Malformed RESP data: got !"
+      @refused
+      @"ERR Malformed RESP data: got !"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])]
+                      (answer srv "-ERR no\r\n:1\r\n!\r\n")
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.ping r))
+                      (note! &out (Redis.read r))
+                      out)))
+    "an error reply is a reply, a malformed one is not")
+
+  (assert-equal test
+    &[@"ERR Broken pipe" @"2" @"3" @refused]
+    &(with-server 1
+                  &(fn [r _]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (for [_ 0 2] (RedisPipeline.add &p @"PING" &[]))
+                      (TcpStream.shutdown-write (Redis.sock r))
+                      (note! &out (Redis.pipeline-exec r &p))
+                      (Array.push-back! &out (Int.str @(Redis.owed r)))
+                      (ignore (Redis.send r @"PING" &[]))
+                      (Array.push-back! &out (Int.str @(Redis.owed r)))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "commands that fail to send are owed a reply as well")
+
+  (assert-equal test
+    &[@late @"ERR Broken pipe" @refused @":1\r\n" @"ERR connection closed"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             big (RESP.Str (String.allocate 20000000 \x))]
+                      (ignore (Redis.send r @"PING" &[]))
+                      (note-sent! &out
+                                  (Redis.send r @"SET" &[(to-redis @"k") big]))
+                      (note-sent! &out (Redis.send r @"PING" &[]))
+                      (note! &out (Redis.ping r))
+                      (answer srv ":1\r\n")
+                      (TcpStream.shutdown-write srv)
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.read r))
+                      out)))
+    "after a command that went out only in part, nothing is sent but earlier replies are read")
+
+  (assert-equal test
+    &[@"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n"
+      @"(Subscribe @\"b\" 2)"
+      @late
+      @"(Message @\"a\" @\"hi\")"
+      @"*3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:3\r\n"
+      @refused]
+    &(with-server 0
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])]
+                      (Redis.set-timeout r 1)
+                      (answer srv
+                              "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n")
+                      (note! &out
+                             (Redis.call r
+                                         @"SUBSCRIBE"
+                                         &[(to-redis @"a") (to-redis @"b")]))
+                      (note! &out (Redis.next-message r))
+                      (note! &out (Redis.next-message r))
+                      (answer srv
+                              "*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$2\r\nhi\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:3\r\n")
+                      (note! &out (Redis.next-message r))
+                      (note! &out (Redis.subscribe r @"c"))
+                      (ignore (Redis.send r @"PING" &[]))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "polling for messages with a timeout never leaves a reply owed")
+
+  (assert-true test
+    (match (TcpListener.bind "127.0.0.1" 0)
+      (Result.Error _) false
+      (Result.Success l)
+        (let-do [r (Redis.open-with-timeout "127.0.0.1"
+                                            (TcpListener.local-port &l)
+                                            -1)]
+          (TcpListener.close l)
+          (Result.error? &r)))
+    "the timeout of open-with-timeout also goes to the connect"))

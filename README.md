@@ -42,11 +42,11 @@ A Redis client library for Carp, supporting Redis 7.x.
 The library provides thin wrappers around all standard Redis commands through
 7.2, so you can call them directly (e.g. `Redis.get`, `Redis.hset`,
 `Redis.lrange`). For commands with complex or variadic arguments, use
-`Redis.send` directly:
+`Redis.call` directly:
 
 ```clojure
-(Redis.send &r @"SET" &[(to-redis @"key") (to-redis @"value")])
-(Redis.read &r)
+(Redis.call &r @"SET"
+            &[(to-redis @"key") (to-redis @"value") (to-redis @"EX") (to-redis 60)])
 ```
 
 The RESP type supports recursive arrays via `Box`, so nested structures
@@ -61,6 +61,52 @@ are rejected. Pub/sub subscription counts remain `Int` and reject larger values.
 Socket reads retain their position within partial arrays and bulk strings.
 Each complete reply is decoded once, including when a large array spans many
 reads.
+
+### Timeouts and late replies
+
+`Redis.open` and `Redis.open-on` set no timeout: a server that never answers
+blocks the program. `Redis.open-with-timeout` takes a limit in seconds for the
+connect and for every later wait for data. `Redis.set-timeout` changes the
+second part on an open connection, for example for a `BLPOP` that waits longer.
+
+A command that times out may still run, and its reply can still arrive. Until
+that reply is read, the connection sends no further commands and returns an
+`Error` for each, because they would get the wrong reply. The simple way out is
+to close it and open a new one. Do not leave the old one open: a `BLPOP` that
+timed out still takes the next job from its queue.
+
+```clojure
+(defn main []
+  (while true
+    (match (Redis.open-with-timeout "127.0.0.1" 6379 5)
+      (Result.Error e) (do (IO.errorln &e) (System.sleep-seconds 1))
+      (Result.Success r)
+        (let-do [ok true]
+          (while-do ok
+            (match (Redis.incr &r @"beats")
+              (Result.Success reply) (println* &reply)
+              (Result.Error e) (do (IO.errorln &e) (set! ok false)))
+            (System.sleep-seconds 1))
+          (Redis.close r)))))
+```
+
+If the late reply matters, read it and go on with the same connection. It can be
+a job that `LPOP` or `BLPOP` has already taken from a queue. A pipeline or a
+transaction can leave several:
+
+```clojure
+(let-do [ok true]
+  (while-do (and ok (> @(Redis.owed &r) 0))
+    (match (Redis.read &r)
+      (Result.Success reply) (println* &reply)
+      (Result.Error e) (do (IO.errorln &e) (set! ok false)))))
+```
+
+After an error, close the connection. If a command went out only in part, its
+reply never comes and nothing more can be sent.
+
+After a timeout, `Redis.send` still sends, and the `Redis.read` after it returns
+the late reply of the command before. For a single command use `Redis.call`.
 
 ### Transactions
 
@@ -140,7 +186,9 @@ After subscribing you can receive the stream of pushed messages with
 `PubSubMessage` covers `Message`, `PMessage` (pattern subscriptions), and the
 `Subscribe`/`Unsubscribe`/`PSubscribe`/`PUnsubscribe` confirmations. To keep
 processing messages in a loop, hand `Redis.listen` a callback — it runs until
-the connection errors out.
+the connection errors out. With a timeout, `Redis.next-message` returns the
+`Error` “Resource temporarily unavailable” when no message arrives in time and
+can be called again, but `Redis.listen` ends.
 
 Full API documentation lives [here](https://veitheller.de/redis).
 
