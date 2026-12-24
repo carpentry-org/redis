@@ -525,22 +525,55 @@ multi-bulk wire string. Sub-commands in `cmd` are separated by spaces (e.g.
               args)])))))
 
 (deftype Redis [sock TcpStream
-                buf (Array Byte)])
+                buf (Array Byte)
+                owed Int])
 
 (defmodule Redis
   (use-all Array Result)
 
-  (doc open-on "opens the connection to Redis on port `port`.")
+  (doc owed "how many replies to commands already sent have not been read yet.
+
+After `CLIENT REPLY OFF` or `SKIP` they never come: set the number back with
+`(Redis.set-owed! &r 0)`.")
+
+  (doc open-on "opens the connection to Redis on port `port`, without a timeout:
+a server that never answers blocks the caller for ever. See
+[`open-with-timeout`](#open-with-timeout) and [`set-timeout`](#set-timeout).")
   (defn open-on [host port]
     (match (TcpStream.connect host port)
-      (Result.Success s) (Success (init s []))
+      (Result.Success s) (Success (init s [] 0))
       (Result.Error e)
         (Error (fmt "Couldn’t connect to %s:%d: %s" host port &e))))
 
-  (doc open "opens the connection to Redis on port 6379.
+  (doc open "opens the connection to Redis on port 6379, without a timeout.
 
-For variable port numbers please check out [`open-on`](#open-on).")
+For variable port numbers please check out [`open-on`](#open-on), for a timeout
+[`open-with-timeout`](#open-with-timeout).")
   (defn open [host] (open-on host 6379))
+
+  (doc set-timeout "limits every wait for data on an open connection to
+`seconds`; 0 means no limit.
+
+When the time is up, the command returns the `Error` “Resource temporarily
+unavailable” and its reply is still owed, see [`call`](#call). A command that
+waits on the server, such as `BLPOP`, needs a limit above its own timeout.")
+  (defn set-timeout [r seconds] (TcpStream.set-timeout (sock r) seconds))
+
+  (doc open-with-timeout
+    "opens the connection to Redis on port `port`, giving up
+after `seconds`, and limits every later wait for data to the same time, see
+[`set-timeout`](#set-timeout). 0 means no limit, as in [`open-on`](#open-on).
+
+If `host` has several addresses, each one gets `seconds`. Looking up the name is
+not limited.")
+  (defn open-with-timeout [host port seconds]
+    (if (= seconds 0)
+      (open-on host port)
+      (match (TcpStream.connect-timeout host port seconds)
+        (Result.Success s)
+          (let-do [r (init s [] 0)] (set-timeout &r seconds) (Success r))
+        (Result.Error e)
+          (Error (fmt "Couldn’t connect to %s:%d: %s" host port &e)))))
 
   (hidden read-n)
   (private read-n)
@@ -596,6 +629,7 @@ Fails as soon as the buffer holds a value that can never decode.")
                     (set! reading false)
                     (set! filling false)))))))
       (set-buf! r acc)
+      (set-owed! r (max 0 (- @(owed r) (Array.length &results))))
       (if (= (Array.length &results) (the Int n))
         (Result.Success results)
         (Result.Error err))))
@@ -605,20 +639,61 @@ Fails as soon as the buffer holds a value that can never decode.")
 Accumulates data across multiple socket reads until a complete RESP value has
 been received. Any extra bytes read past that value — for example a pushed
 pub/sub reply that coalesced into the same packet — are retained on the
-connection for the next [`read`](#read), so no reply is ever dropped.")
+connection for the next [`read`](#read), so no reply is ever dropped. So are the
+bytes of a value that is cut off by a timeout.
+
+After a timeout this returns the late reply, see [`call`](#call).")
   (defn read [r]
     (match (read-n r 1)
       (Result.Success rs) (Result.Success @(Array.unsafe-nth &rs 0))
       (Result.Error e) (Result.Error e)))
 
-  (doc send "sends the command `cmd` with the arguments `args` to Redis.
-
-Returns `(Result () String)`, propagating any socket errors.")
-  (defn send [r cmd args]
-    (let [msg (RESP.encode-command &cmd args)]
-      (match (TcpStream.send (sock r) &msg)
+  (hidden send-owing)
+  (private send-owing)
+  (defn send-owing [r wire n]
+    (do
+      (set-owed! r (+ @(owed r) n))
+      (match (TcpStream.send (sock r) wire)
         (Result.Success _n) (Result.Success ())
         (Result.Error e) (Result.Error e))))
+
+  (doc send "sends the command `cmd` with the arguments `args` to Redis and
+leaves its reply to a later [`read`](#read).
+
+Several `send`s can be followed by as many `read`s. Until then
+[`call`](#call), pipelines and transactions refuse to run. A `send` that fails
+is owed a reply as well, because part of the command may have gone out.
+
+Returns `(Result () String)`, propagating any socket errors.")
+  (defn send [r cmd args] (send-owing r &(RESP.encode-command &cmd args) 1))
+
+  (hidden exchange)
+  (private exchange)
+  (doc exchange
+    "sends `wire` and reads its `n` replies, unless earlier ones are still owed.")
+  (defn exchange [r wire n]
+    (if (> @(owed r) 0)
+      (Error
+        @"not sent: an earlier command still has no reply, read it with Redis.read or open a new connection")
+      (match (send-owing r wire n)
+        (Result.Error e) (Error e)
+        (Result.Success _) (read-n r n))))
+
+  (doc call
+    "sends the command `cmd` with the arguments `args` to Redis and reads
+its reply. All command wrappers go through it. Sub-commands in `cmd` are
+separated by spaces, e.g. `@\"CLIENT ID\"`.
+
+If an earlier command still has no reply, for example after a timeout, this
+sends nothing and returns an `Error`: the late reply would be taken for the
+reply to this command. Get it with [`read`](#read) and go on, or open a new
+connection.
+
+Returns `(Result RESP String)`. An error reply from Redis is a `RESP.Err`.")
+  (defn call [r cmd args]
+    (match (exchange r &(RESP.encode-command &cmd args) 1)
+      (Result.Success rs) (Success @(Array.unsafe-nth &rs 0))
+      (Result.Error e) (Error e)))
 
   (doc close "closes the connection to Redis.")
   (defn close [r] (TcpStream.close @(sock &r))))
@@ -750,7 +825,8 @@ an unknown kind, a wrong element count, or a field of the wrong type.")
 Blocks until one complete `RESP` value has been received (see [`read`](#read)),
 then pipes it through
 [`PubSubMessage.decode-message`](PubSubMessage.html#decode-message). Propagates
-read errors and decoding errors as an `Error`.")
+read errors and decoding errors as an `Error`. After a timeout it can be called
+again.")
   (defn next-message [r]
     (match (read r)
       (Result.Error e) (Result.Error e)
@@ -761,7 +837,8 @@ read errors and decoding errors as an `Error`.")
 
 Loops on [`next-message`](#next-message), invoking `callback` by reference for
 every message, until a read or decode error is returned — e.g. the connection
-is closed. That terminating error is returned to the caller.")
+is closed, or no message arrives within the connection’s timeout. That
+terminating error is returned to the caller.")
   (defn listen [r callback]
     (let-do [err @""
              running true]
@@ -799,15 +876,10 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
         (list 'defn
               cmd
               (collect-into (cons 'r args) array)
-              (list 'match
-                    (list 'Redis.send
-                          'r
-                          (list 'copy (rtreat- (Symbol.str cmd)))
-                          (list 'ref (rconv- args)))
-                    '(Result.Error e)
-                    '(Result.Error e)
-                    '(Result.Success _)
-                    '(Redis.read r)))))
+              (list 'Redis.call
+                    'r
+                    (list 'copy (rtreat- (Symbol.str cmd)))
+                    (list 'ref (rconv- args))))))
 
 (defredis append key value)
 (defredis auth password)
@@ -1158,14 +1230,16 @@ hyphens to spaces automatically, but `add` does not.")
     "sends all commands in the pipeline and reads all responses.
 
 Returns `(Result (Array RESP) String)` with one RESP value per command,
-in the order they were added.")
+in the order they were added.
+
+Refuses to run while an earlier reply is owed, like [`call`](#call). After a
+timeout, the replies that did arrive are lost and [`owed`](#owed) says how many
+are still to come.")
   (defn pipeline-exec [r p]
     (let [n @(RedisPipeline.count p)]
       (if (= n 0)
         (Result.Success (the (Array RESP) []))
-        (match (TcpStream.send (sock r) &(StringBuf.str (RedisPipeline.buf p)))
-          (Result.Error e) (Result.Error e)
-          (Result.Success _) (read-n r n))))))
+        (exchange r &(StringBuf.str (RedisPipeline.buf p)) n)))))
 
 (defndynamic pipeline-cmd- [cmd]
   (let [name (car cmd)
@@ -1290,16 +1364,14 @@ would mistake for its own.
 
 Returns `(Result TransactionResult String)`. Unlike
 [`pipeline-exec`](#pipeline-exec) an empty batch is still sent, because an empty
-transaction clears the keys the connection is watching.")
+transaction clears the keys the connection is watching. Earlier replies and
+timeouts are treated as in [`pipeline-exec`](#pipeline-exec); the last reply
+still to come is `EXEC`’s.")
   (defn transaction-exec [r p]
     (let [n @(RedisPipeline.count p)]
-      (match (TcpStream.send (sock r) &(RedisPipeline.transaction-str p))
+      (match (exchange r &(RedisPipeline.transaction-str p) (+ n 2))
         (Result.Error e) (Result.Error e)
-        (Result.Success _)
-          (match (read-n r (+ n 2))
-            (Result.Error e) (Result.Error e)
-            (Result.Success replies)
-              (TransactionResult.decode-replies &replies n))))))
+        (Result.Success replies) (TransactionResult.decode-replies &replies n)))))
 
 (doc with-transaction "runs Redis commands as a single transaction.
 
@@ -1321,9 +1393,10 @@ Returns `(Result TransactionResult String)`.
           (cons 'do (pipeline-cmds- cmds)))))
 
 (doc Redis "is a wrapper around Redis connections. It supports opening a
-connection using [`open`](#open) or [`open-on`](#open-on), reading from and
-sending to the connection (using [`read`](#read) and [`send`](#send),
-respectively), and contains thin wrappers around all Redis commands through 7.2.
+connection using [`open`](#open), [`open-on`](#open-on) or
+[`open-with-timeout`](#open-with-timeout), sending a command and reading its
+reply (using [`call`](#call), or [`send`](#send) and [`read`](#read) for one
+half each), and contains thin wrappers around all Redis commands through 7.2.
 
 Commands can also be batched using [`pipeline-exec`](#pipeline-exec) or the
 `with-pipeline` macro to reduce round-trip latency, or run atomically using
