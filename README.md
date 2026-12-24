@@ -190,6 +190,13 @@ the connection errors out. With a timeout, `Redis.next-message` returns the
 `Error` “Resource temporarily unavailable” when no message arrives in time and
 can be called again, but `Redis.listen` ends.
 
+A subscribed connection can still subscribe, unsubscribe and `PING`. Messages
+that arrive before the reply are kept for `Redis.next-message`. Redis confirms
+every channel of a `SUBSCRIBE` or `UNSUBSCRIBE`: the call returns the first
+confirmation, and `Redis.next-message` the others. To see where they end, the
+library sends a `PING` after such a command and drops the answer. This works with
+`Redis.call` and the wrappers, not with `Redis.send`, pipelines or transactions.
+
 Full API documentation lives [here](https://veitheller.de/redis).
 
 More examples are in the [`examples`](./examples) directory.
