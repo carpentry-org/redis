@@ -532,6 +532,7 @@ multi-bulk wire string. Sub-commands in `cmd` are separated by spaces (e.g.
   (use-all Array Result)
 
   (doc owed "how many replies to commands already sent have not been read yet.
+A command that could not be sent in full counts too, but its reply never comes.
 
 After `CLIENT REPLY OFF` or `SKIP` they never come: set the number back with
 `(Redis.set-owed! &r 0)`.")
@@ -551,8 +552,8 @@ For variable port numbers please check out [`open-on`](#open-on), for a timeout
 [`open-with-timeout`](#open-with-timeout).")
   (defn open [host] (open-on host 6379))
 
-  (doc set-timeout "limits every wait for data on an open connection to
-`seconds`; 0 means no limit.
+  (doc set-timeout "limits every wait on an open connection, to read or to send,
+to `seconds`; 0 means no limit.
 
 When the time is up, the command returns the `Error` “Resource temporarily
 unavailable” and its reply is still owed, see [`call`](#call). A command that
@@ -650,19 +651,26 @@ After a timeout this returns the late reply, see [`call`](#call).")
 
   (hidden send-owing)
   (private send-owing)
+  ; a failed send can stop inside a command, so nothing may follow it
   (defn send-owing [r wire n]
     (do
       (set-owed! r (+ @(owed r) n))
       (match (TcpStream.send (sock r) wire)
         (Result.Success _n) (Result.Success ())
-        (Result.Error e) (Result.Error e))))
+        (Result.Error e)
+          (do (TcpStream.shutdown-write (sock r)) (Result.Error e)))))
 
   (doc send "sends the command `cmd` with the arguments `args` to Redis and
 leaves its reply to a later [`read`](#read).
 
 Several `send`s can be followed by as many `read`s. Until then
-[`call`](#call), pipelines and transactions refuse to run. A `send` that fails
-is owed a reply as well, because part of the command may have gone out.
+[`call`](#call), pipelines and transactions refuse to run, but `send` does not:
+after a timeout, the next `read` returns the late reply and not the one to the
+last `send`. For one command at a time use [`call`](#call).
+
+If a command cannot be sent in full, its reply never comes and nothing more can
+be sent on this connection. Replies to earlier commands can still be read, then
+close it.
 
 Returns `(Result () String)`, propagating any socket errors.")
   (defn send [r cmd args] (send-owing r &(RESP.encode-command &cmd args) 1))
@@ -674,7 +682,7 @@ Returns `(Result () String)`, propagating any socket errors.")
   (defn exchange [r wire n]
     (if (> @(owed r) 0)
       (Error
-        @"not sent: an earlier command still has no reply, read it with Redis.read or open a new connection")
+        @"not sent: an earlier command still has no reply, read it with Redis.read or, if that fails, close this connection and open a new one")
       (match (send-owing r wire n)
         (Result.Error e) (Error e)
         (Result.Success _) (read-n r n))))
@@ -686,8 +694,10 @@ separated by spaces, e.g. `@\"CLIENT ID\"`.
 
 If an earlier command still has no reply, for example after a timeout, this
 sends nothing and returns an `Error`: the late reply would be taken for the
-reply to this command. Get it with [`read`](#read) and go on, or open a new
-connection.
+reply to this command. Get it with [`read`](#read) and go on, or close this
+connection and open a new one. After a command that could not be sent in full,
+only closing helps, see [`send`](#send). Do not leave the old connection open: a
+`BLPOP` that timed out still takes the next job from its queue.
 
 Returns `(Result RESP String)`. An error reply from Redis is a `RESP.Err`.")
   (defn call [r cmd args]
@@ -1234,7 +1244,7 @@ in the order they were added.
 
 Refuses to run while an earlier reply is owed, like [`call`](#call). After a
 timeout, the replies that did arrive are lost and [`owed`](#owed) says how many
-are still to come.")
+are missing.")
   (defn pipeline-exec [r p]
     (let [n @(RedisPipeline.count p)]
       (if (= n 0)

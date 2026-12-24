@@ -162,10 +162,12 @@ waits for ever fails its row instead of stopping the suite.")
 
 (defn note! [out res] (Array.push-back! out (show-reply res)))
 
+(defn note-sent! [out res] (note! out (Result.map res &(fn [_] @"sent"))))
+
 (def late "ERR Resource temporarily unavailable")
 
 (def refused
-  "ERR not sent: an earlier command still has no reply, read it with Redis.read or open a new connection")
+  "ERR not sent: an earlier command still has no reply, read it with Redis.read or, if that fails, close this connection and open a new one")
 
 (doc prefix-counts
   "how many values every prefix of `s` decodes to, one digit per prefix length
@@ -1871,6 +1873,22 @@ shows up as leftovers a later command would misread.")
     "a pipeline that times out half way is owed the replies still missing")
 
   (assert-equal test
+    &[@late @"2" @":1\r\n" @":2\r\n" @":3\r\n"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             p (RedisPipeline.begin)]
+                      (for [_ 0 2] (RedisPipeline.add &p @"PING" &[]))
+                      (note! &out (Redis.pipeline-exec r &p))
+                      (Array.push-back! &out (Int.str @(Redis.owed r)))
+                      (answer srv ":1\r\n:2\r\n:3\r\n")
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.ping r))
+                      out)))
+    "a pipeline without any reply is owed all of them")
+
+  (assert-equal test
     &[@"(QueueFailed [(QueueError 0 @\"no\")])"
       @":1\r\n"
       @"ERR connection closed"
@@ -1923,6 +1941,24 @@ shows up as leftovers a later command would misread.")
                       (note! &out (Redis.ping r))
                       out)))
     "commands that fail to send are owed a reply as well")
+
+  (assert-equal test
+    &[@late @"ERR Broken pipe" @refused @":1\r\n" @"ERR connection closed"]
+    &(with-server 1
+                  &(fn [r srv]
+                    (let-do [out (the (Array String) [])
+                             big (RESP.Str (String.allocate 20000000 \x))]
+                      (ignore (Redis.send r @"PING" &[]))
+                      (note-sent! &out
+                                  (Redis.send r @"SET" &[(to-redis @"k") big]))
+                      (note-sent! &out (Redis.send r @"PING" &[]))
+                      (note! &out (Redis.ping r))
+                      (answer srv ":1\r\n")
+                      (TcpStream.shutdown-write srv)
+                      (note! &out (Redis.read r))
+                      (note! &out (Redis.read r))
+                      out)))
+    "after a command that went out only in part, nothing is sent but earlier replies are read")
 
   (assert-equal test
     &[@"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n"

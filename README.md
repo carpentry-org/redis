@@ -72,7 +72,8 @@ second part on an open connection, for example for a `BLPOP` that waits longer.
 A command that times out may still run, and its reply can still arrive. Until
 that reply is read, the connection sends no further commands and returns an
 `Error` for each, because they would get the wrong reply. The simple way out is
-a new connection:
+to close it and open a new one. Do not leave the old one open: a `BLPOP` that
+timed out still takes the next job from its queue.
 
 ```clojure
 (defn main []
@@ -89,9 +90,23 @@ a new connection:
           (Redis.close r)))))
 ```
 
-If the late reply matters, get it with `Redis.read` and go on with the same
-connection. It can be a job that `BLPOP` has already taken from a queue. A
-pipeline or a transaction can leave several, `(Redis.owed &r)` says how many.
+If the late reply matters, read it and go on with the same connection. It can be
+a job that `LPOP` or `BLPOP` has already taken from a queue. A pipeline or a
+transaction can leave several:
+
+```clojure
+(let-do [ok true]
+  (while-do (and ok (> @(Redis.owed &r) 0))
+    (match (Redis.read &r)
+      (Result.Success reply) (println* &reply)
+      (Result.Error e) (do (IO.errorln &e) (set! ok false)))))
+```
+
+After an error, close the connection. If a command went out only in part, its
+reply never comes and nothing more can be sent.
+
+After a timeout, `Redis.send` still sends, and the `Redis.read` after it returns
+the late reply of the command before. For a single command use `Redis.call`.
 
 ### Transactions
 
