@@ -169,6 +169,42 @@ waits for ever fails its row instead of stopping the suite.")
 (def refused
   "ERR not sent: an earlier command still has no reply, read it with Redis.read or, if that fails, close this connection and open a new one")
 
+(def sub-a "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n")
+
+(def sub-b "*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n")
+
+(def unsub "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n")
+
+(def hi "*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$2\r\nhi\r\n")
+
+(def pong "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+
+(def a-list "*2\r\n$7\r\nmessage\r\n$1\r\nx\r\n")
+
+(doc talk
+  "what the client gets in a conversation. A string that ends in a newline is sent
+by the server, the others are steps of the client, separated by `, `: `next`,
+`read` or a command. `sent` is what the server has received.")
+(defn talk [lines]
+  (with-server 1
+               &(fn [r srv]
+                 (let-do [out (the (Array String) [])]
+                   (for [i 0 (Array.length lines)]
+                     (let [line (Array.unsafe-nth lines i)]
+                       (if (String.ends-with? line "\n")
+                         (answer srv line)
+                         (let [steps (Pattern.split #", " line)]
+                           (for [j 0 (Array.length &steps)]
+                             (let [step (Array.unsafe-nth &steps j)]
+                               (cond
+                                 (= step "next")
+                                   (note! &out (Redis.next-message r))
+                                 (= step "read") (note! &out (Redis.read r))
+                                 (= step "sent")
+                                   (note! &out (TcpStream.read srv))
+                                 (note! &out (Redis.call r @step &[])))))))))
+                   out))))
+
 (doc prefix-counts
   "how many values every prefix of `s` decodes to, one digit per prefix length
 from 0 to `(String.length s)`.")
@@ -1971,8 +2007,7 @@ shows up as leftovers a later command would misread.")
                   &(fn [r srv]
                     (let-do [out (the (Array String) [])]
                       (Redis.set-timeout r 1)
-                      (answer srv
-                              "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n")
+                      (answer srv &(String.concat &[@sub-a @sub-b @pong]))
                       (note! &out
                              (Redis.call r
                                          @"SUBSCRIBE"
@@ -1987,6 +2022,100 @@ shows up as leftovers a later command would misread.")
                       (note! &out (Redis.ping r))
                       out)))
     "polling for messages with a timeout never leaves a reply owed")
+
+  ; --- replies and pub/sub messages on one connection ---
+  (assert-equal test
+    &[@sub-a
+      @pong
+      @"*3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n"
+      @a-list
+      @"(Subscribe @\"b\" 2)"
+      @"(Unsubscribe @\"a\" 0)"]
+    &(talk
+      &[@sub-a
+        @sub-b
+        @pong
+        @pong
+        @"*3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n"
+        @unsub
+        @"+PONG\r\n"
+        @a-list
+        @"SUBSCRIBE a b, PING, UNSUBSCRIBE, LRANGE l 0 -1, next, next"])
+    "only the first confirmation is a reply, the others come from next-message")
+
+  (assert-equal test
+    &[@sub-a
+      @sub-b
+      @"(Message @\"a\" @\"hi\")"
+      @pong
+      @"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$3\r\ntwo\r\n"
+      @"(Message @\"a\" @\"three\")"]
+    &(talk
+      &[@sub-a
+        @pong
+        @hi
+        @"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$3\r\ntwo\r\n"
+        @sub-b
+        @pong
+        @"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$5\r\nthree\r\n"
+        @pong
+        @"SUBSCRIBE a, SUBSCRIBE b, next, PING, read, next"])
+    "messages in front of a reply are kept in order for next-message and read")
+
+  (assert-equal test
+    &[@sub-a @"$5\r\nRESET\r\n" @a-list @"(Message @\"a\" @\"hi\")"]
+    &(talk
+      &[@sub-a
+        @pong
+        @hi
+        @"+RESET\r\n"
+        @a-list
+        @"SUBSCRIBE a, RESET, LRANGE l 0 -1, next"])
+    "RESET ends the subscriptions")
+
+  (assert-equal test
+    &[@sub-a @"-NOPERM\r\n" @unsub @a-list @"(Message @\"a\" @\"hi\")"]
+    &(talk
+      &[@sub-a
+        @"-NOPERM\r\n"
+        @hi
+        @"-NOPERM\r\n"
+        @unsub
+        @"-NOPERM\r\n"
+        @a-list
+        @"SUBSCRIBE a, PING, UNSUBSCRIBE, LRANGE l 0 -1, next"])
+    "a user who may not PING gets the right replies, too")
+
+  (assert-equal test
+    &[@sub-a
+      @late
+      @"(Message @\"a\" @\"hi\")"
+      @refused
+      @sub-b
+      @"(PMessage @\"p*\" @\"pa\" @\"hi\")"
+      @pong
+      @pong]
+    &(talk
+      &[@sub-a
+        @pong
+        @"SUBSCRIBE a, SUBSCRIBE b"
+        @hi
+        @"*4\r\n$8\r\npmessage\r\n$2\r\np*\r\n$2\r\npa\r\n$2\r\nhi\r\n"
+        @sub-b
+        @pong
+        @pong
+        @pong
+        @"next, SUBSCRIBE c, read, next, PING, PING"])
+    "a late reply stays owed while messages come in, and read returns it first")
+
+  (assert-equal test
+    &[@sub-a
+      @late
+      @"*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n"
+      @"(Message @\"a\" @\"hi\")"
+      @pong]
+    &(talk &[@sub-a @"SUBSCRIBE a, next, sent" @pong @hi @pong @"next, PING"])
+    "a late pong is neither a message nor the reply to the next command")
 
   (assert-true test
     (match (TcpListener.bind "127.0.0.1" 0)
