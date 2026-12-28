@@ -11,7 +11,7 @@
 ## Installation
 
 ```
-(load \"git@github.com:carpentry-org/redis@0.3.2\")
+(load \"git@github.com:carpentry-org/redis@0.4.0\")
 ```
 
 ## Example
