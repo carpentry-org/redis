@@ -26,6 +26,11 @@ A Redis client library for Carp, supporting Redis 7.x.
         (println* &(Redis.rpush &r @"mylist" @"b"))
         (println* &(Redis.lrange &r @"mylist" @"0" @"-1"))
 
+        ; the members of a sorted set are ordered by score
+        (println* &(Redis.zadd &r @"scores" @"20" @"bob"))
+        (println* &(Redis.zadd &r @"scores" @"10" @"alice"))
+        (println* &(Redis.zrange &r @"scores" @"0" @"-1"))
+
         ; pattern match on responses
         (match (Redis.get &r @"key")
           (Result.Success resp)
@@ -41,8 +46,9 @@ A Redis client library for Carp, supporting Redis 7.x.
 
 The library provides thin wrappers around all standard Redis commands through
 7.2, so you can call them directly (e.g. `Redis.get`, `Redis.hset`,
-`Redis.lrange`). For commands with complex or variadic arguments, use
-`Redis.call` directly:
+`Redis.lrange`). Fixed words of a command, such as `STREAMS`, are passed like
+any other argument: `(Redis.xread &r @"STREAMS" @"events" @"0")`. For commands
+with complex or variadic arguments, use `Redis.call` directly:
 
 ```clojure
 (Redis.call &r @"SET"

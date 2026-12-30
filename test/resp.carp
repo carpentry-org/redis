@@ -205,6 +205,26 @@ by the server, the others are steps of the client, separated by `, `: `next`,
                                  (note! &out (Redis.call r @step &[])))))))))
                    out))))
 
+(doc sent-by
+  "the commands `f` sends to a server that answers each with `+OK`, one per line:
+how many words, then the words.")
+(defn sent-by [f]
+  (with-server 1
+               &(fn [r srv]
+                 (let-do [wire (the (Array Byte) [])]
+                   (answer srv &(String.repeat 99 "+OK\r\n"))
+                   (ignore (~f r))
+                   (TcpStream.shutdown-write (Redis.sock r))
+                   (while (match (TcpStream.read-append srv &wire)
+                       (Result.Success n) (> n 0)
+                       _ false)
+                     ())
+                   (Pattern.split #"\r\n"
+                                  &(Pattern.substitute #"\r\n\$[0-9]+\r\n"
+                                                       &(String.from-bytes &wire)
+                                                       " "
+                                                       -1))))))
+
 (doc prefix-counts
   "how many values every prefix of `s` decodes to, one digit per prefix length
 from 0 to `(String.length s)`.")
@@ -2126,4 +2146,93 @@ shows up as leftovers a later command would misread.")
                                             -1)]
           (TcpListener.close l)
           (Result.error? &r)))
-    "the timeout of open-with-timeout also goes to the connect"))
+    "the timeout of open-with-timeout also goes to the connect")
+
+  ; --- command wrappers ---
+  (assert-equal test
+    &[@"*3 client kill 127.0.0.1:1"
+      @"*3 client no-evict ON"
+      @"*3 client no-touch ON"
+      @"*2 memory malloc-stats"
+      @"*4 command getkeys get k"
+      @"*4 cluster addslotsrange 1 9"
+      @"*4 cluster delslotsrange 2 9"
+      @"*3 cluster set-config-epoch 7"
+      @"*5 cluster setslot 1 NODE id"
+      @"*3 cluster count-failure-reports id"
+      @"*4 zadd z 1 a"
+      @"*4 zmpop 1 z MIN"
+      @"*5 bzmpop 2 1 z MAX"
+      @"*4 lmpop 1 l LEFT"
+      @"*5 blmpop 2 1 l RIGHT"
+      @"*6 georadius g 13 52 9 km"
+      @"*5 georadiusbymember g here 9 km"
+      @"*8 geosearch g FROMLONLAT 13 52 BYRADIUS 9 km"
+      @"*9 geosearchstore to g FROMLONLAT 13 52 BYRADIUS 9 km"
+      @"*5 xgroup create s g 0"
+      @"*7 xreadgroup GROUP g me STREAMS s >"
+      @"*4 xread STREAMS s 0"
+      @"*3 xinfo stream s"
+      @"*3 xinfo groups s"
+      @"*4 xinfo consumers s g"
+      @"*5 xgroup setid s g 0"
+      @"*4 xgroup destroy s g"
+      @""]
+    &(sent-by
+      &(fn [r]
+        [(Redis.client-kill r @"127.0.0.1:1")
+         (Redis.client-no-evict r @"ON")
+         (Redis.client-no-touch r @"ON")
+         (Redis.memory-malloc-stats r)
+         (Redis.command-getkeys r @"get" @"k")
+         (Redis.cluster-addslotsrange r @"1" @"9")
+         (Redis.cluster-delslotsrange r @"2" @"9")
+         (Redis.cluster-set-config-epoch r @"7")
+         (Redis.cluster-setslot r @"1" @"NODE" @"id")
+         (Redis.cluster-count-failure-reports r @"id")
+         (Redis.zadd r @"z" @"1" @"a")
+         (Redis.zmpop r @"1" @"z" @"MIN")
+         (Redis.bzmpop r @"2" @"1" @"z" @"MAX")
+         (Redis.lmpop r @"1" @"l" @"LEFT")
+         (Redis.blmpop r @"2" @"1" @"l" @"RIGHT")
+         (Redis.georadius r @"g" @"13" @"52" @"9" @"km")
+         (Redis.georadiusbymember r @"g" @"here" @"9" @"km")
+         (Redis.geosearch r
+                          @"g"
+                          @"FROMLONLAT"
+                          @"13"
+                          @"52"
+                          @"BYRADIUS"
+                          @"9"
+                          @"km")
+         (Redis.geosearchstore r
+                               @"to"
+                               @"g"
+                               @"FROMLONLAT"
+                               @"13"
+                               @"52"
+                               @"BYRADIUS"
+                               @"9"
+                               @"km")
+         (Redis.xgroup-create r @"s" @"g" @"0")
+         (Redis.xreadgroup r @"GROUP" @"g" @"me" @"STREAMS" @"s" @">")
+         (Redis.xread r @"STREAMS" @"s" @"0")
+         (Redis.xinfo-stream r @"s")
+         (Redis.xinfo-groups r @"s")
+         (Redis.xinfo-consumers r @"s" @"g")
+         (Redis.xgroup-setid r @"s" @"g" @"0")
+         (Redis.xgroup-destroy r @"s" @"g")]))
+    "wrappers send their arguments in order, and only the first hyphen of a name separates words")
+
+  (assert-equal test
+    &[@"*3 client no-evict ON"
+      @"*1 MULTI"
+      @"*3 client no-evict ON"
+      @"*1 EXEC"
+      @""]
+    &(sent-by
+      &(fn [r]
+        (do
+          (ignore (with-pipeline r (client-no-evict @"ON")))
+          (with-transaction r (client-no-evict @"ON")))))
+    "pipelines and transactions split names like the wrappers"))
