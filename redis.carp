@@ -951,8 +951,7 @@ terminating error is returned to the caller.")
   (let [i (String.index-of s \-)]
     (if (= i -1)
       s
-      (String.concat
-        [(String.prefix s i) " " (rtreat- (String.suffix s (+ i 1)))]))))
+      (String.concat [(String.prefix s i) " " (String.suffix s (+ i 1))]))))
 
 (defndynamic rconv- [args]
   (if (= (length args) 0)
@@ -994,7 +993,7 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis bzpopmin key timeout)
 (defredis bzpopmax key timeout)
 (defredis client-id)
-(defredis client-kill)
+(defredis client-kill addr)
 (defredis client-list)
 (defredis client-getname)
 (defredis client-pause timeout)
@@ -1019,13 +1018,13 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis cluster-reset)
 (defredis cluster-saveconfig)
 (defredis cluster-set-config-epoch config-epoch)
-(defredis cluster-setslot slot)
+(defredis cluster-setslot slot subcommand node-id)
 (defredis cluster-slaves node-id)
 (defredis cluster-replicas node-id)
 (defredis cluster-slots)
 (defredis command)
 (defredis command-count)
-(defredis command-getkeys)
+(defredis command-getkeys command arg)
 (defredis command-info command-name)
 (defredis config-get parameter)
 (defredis config-rewrite)
@@ -1052,8 +1051,8 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis geohash key member)
 (defredis geopos key member)
 (defredis geodist key member1 member2)
-(defredis georadius key longitude latitude radius)
-(defredis georadiusbymember key member radius)
+(defredis georadius key longitude latitude radius unit)
+(defredis georadiusbymember key member radius unit)
 (defredis get key)
 (defredis getbit key offset)
 (defredis getrange key start end)
@@ -1176,7 +1175,7 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis unwatch)
 (defredis wait numreplicas timeout)
 (defredis watch key)
-(defredis zadd key)
+(defredis zadd key score member)
 (defredis zcard key)
 (defredis zcount key min max)
 (defredis zincrby key increment member)
@@ -1202,16 +1201,20 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis sscan key cursor)
 (defredis hscan key cursor)
 (defredis zscan key cursor)
-(defredis xinfo)
+(defredis xinfo-stream key)
+(defredis xinfo-groups key)
+(defredis xinfo-consumers key group)
 (defredis xadd key ID field value)
 (defredis xtrim key MAXLEN count)
 (defredis xdel key ID)
 (defredis xrange key start end)
 (defredis xrevrange key end start)
 (defredis xlen key)
-(defredis xread)
-(defredis xgroup)
-(defredis xreadgroup GROUP group consumer)
+(defredis xread STREAMS key ID)
+(defredis xgroup-create key group ID)
+(defredis xgroup-setid key group ID)
+(defredis xgroup-destroy key group)
+(defredis xreadgroup GROUP group consumer STREAMS key ID)
 (defredis xack key group ID)
 (defredis xclaim key group consumer min-idle-time ID)
 (defredis xpending key group)
@@ -1255,8 +1258,16 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis zrangestore dst src min max)
 (defredis zrandmember key)
 (defredis hrandfield key)
-(defredis geosearch key)
-(defredis geosearchstore destination source)
+(defredis geosearch key FROMLONLAT longitude latitude BYRADIUS radius unit)
+(defredis geosearchstore
+          destination
+          source
+          FROMLONLAT
+          longitude
+          latitude
+          BYRADIUS
+          radius
+          unit)
 (defredis xautoclaim key group consumer min-idle-time start)
 (defredis xgroup-createconsumer key groupname consumername)
 (defredis xgroup-delconsumer key groupname consumername)
@@ -1273,10 +1284,10 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis eval_ro script numkeys key)
 (defredis evalsha_ro sha1 numkeys key)
 (defredis sort_ro key)
-(defredis lmpop numkeys key)
-(defredis blmpop timeout numkeys key)
-(defredis zmpop numkeys key)
-(defredis bzmpop timeout numkeys key)
+(defredis lmpop numkeys key where)
+(defredis blmpop timeout numkeys key where)
+(defredis zmpop numkeys key where)
+(defredis bzmpop timeout numkeys key where)
 (defredis zintercard numkeys key)
 (defredis sintercard numkeys key)
 (defredis expiretime key)
@@ -1284,8 +1295,8 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
 (defredis lcs key1 key2)
 (defredis cluster-shards)
 (defredis cluster-links)
-(defredis cluster-addslotsrange slot)
-(defredis cluster-delslotsrange slot)
+(defredis cluster-addslotsrange start-slot end-slot)
+(defredis cluster-delslotsrange start-slot end-slot)
 (defredis client-no-evict mode)
 (defredis ssubscribe channel)
 (defredis sunsubscribe)
@@ -1309,8 +1320,8 @@ It takes the same arguments as the [Redis command](https://redis.io/commands/"
   (doc add "adds a command to the pipeline.
 
 The command name must use spaces to separate sub-commands (e.g.
-`@\"CLIENT ID\"`, not `@\"client-id\"`). The `with-pipeline` macro converts
-hyphens to spaces automatically, but `add` does not.")
+`@\"CLIENT ID\"`, not `@\"client-id\"`). The `with-pipeline` macro turns the
+first hyphen of a name into a space, but `add` does not.")
   (defn add [p cmd args]
     (let-do [msg (RESP.encode-command &cmd args)]
       (StringBuf.append-str (buf p) &msg)
